@@ -23,10 +23,11 @@ from mlflow.crewai.autolog import (
     patched_standalone_call,
 )
 from mlflow.entities.span import SpanType
-from mlflow.tracing.constant import TokenUsageKey
+from mlflow.tracing.constant import SpanAttributeKey, TokenUsageKey
 from mlflow.tracing.utils import TraceJSONEncoder
 from mlflow.version import IS_TRACING_SDK_ONLY
 
+from tests.helper_functions import start_mock_openai_server
 from tests.tracing.helper import get_traces
 
 # This is a special word for CrewAI to complete the agent execution: https://github.com/crewAIInc/crewAI/blob/c6a6c918e0eba167be1fb82831c73dd664c641e3/src/crewai/agents/parser.py#L7
@@ -367,6 +368,33 @@ def test_kickoff_failure(simple_agent_1, task_1, autolog):
     assert span_3.inputs["messages"] is not None
     assert span_3.status.status_code == "ERROR"
     assert span_3.model_name == "openai/gpt-4o-mini"
+
+
+@pytest.mark.skipif(not _IS_CREWAI_V1_OR_LATER, reason="Native LLMs were added in 1.0.0")
+def test_kickoff_native_llm(simple_agent_1, task_1, autolog, mock_litellm_cost):
+    autolog()
+    with start_mock_openai_server() as base_url:
+        simple_agent_1.llm = crewai.LLM(model="openai/gpt-4o-mini", base_url=base_url)
+        crew = Crew(agents=[simple_agent_1], tasks=[task_1])
+        # The LLM's own token counts are cumulative, so run twice to check per-call usage
+        crew.kickoff()
+        crew.kickoff()
+
+    traces = get_traces()
+    assert len(traces) == 2
+    for trace in traces:
+        agent_span = next(s for s in trace.data.spans if s.span_type == SpanType.AGENT)
+        [llm_span] = [s for s in trace.data.spans if s.span_type == SpanType.LLM]
+        assert llm_span.name == "gpt-4o-mini"
+        assert llm_span.parent_id == agent_span.span_id
+        assert _TASK_1_DESCRIPTION in json.dumps(llm_span.inputs["messages"])
+        assert _TASK_1_DESCRIPTION in llm_span.outputs  # the mock server echoes the messages
+        assert llm_span.get_attribute(SpanAttributeKey.MODEL_PROVIDER) == "openai"
+        assert trace.info.token_usage == {
+            TokenUsageKey.INPUT_TOKENS: 9,
+            TokenUsageKey.OUTPUT_TOKENS: 12,
+            TokenUsageKey.TOTAL_TOKENS: 21,
+        }
 
 
 @pytest.mark.skipif(
@@ -947,6 +975,7 @@ def test_sanitize_value_fails_closed_when_sanitization_raises():
         ("client_secret", 0),
         ("Authorization", 0),
         ("aws_credentials", 0),
+        ("aws_access_key_id", 0),
         ("api_key", 0),
         ("apiKey", 0),
         ("max_tokens", 1),

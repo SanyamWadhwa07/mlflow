@@ -22,7 +22,7 @@ _logger = logging.getLogger(__name__)
 # `auth_token`, or `accessToken`. Credential keys end with `token`, so `max_tokens`,
 # `tokenizer`, and `token_usage` (legitimate LLM configuration and usage fields) are kept.
 _SENSITIVE_KEY_PATTERN = re.compile(
-    r"(?i:api_?key|secret|password|authorization|credential)"  # anywhere in the key
+    r"(?i:api_?key|access_?key|secret|password|authorization|credential)"  # anywhere in the key
     r"|(?<![A-Za-z])(?i:token)$"  # snake_case / standalone `token`
     r"|(?<=[a-z])Token$"  # camelCase `accessToken`
 )
@@ -85,9 +85,11 @@ def patched_class_call(original, self, *args, **kwargs):
         # CrewAI reports only crew-level usage totals.
         # This patch hooks LiteLLM's `completion` to capture each response
         # so per-call LLM usage can be logged.
-        capture_context = (
-            _capture_llm_response(self) if span_type == SpanType.LLM else nullcontext()
-        )
+        capture_context = nullcontext()
+        if _is_native_llm(self):
+            capture_context = _record_native_llm_usage(span, self)
+        elif span_type == SpanType.LLM:
+            capture_context = _capture_llm_response(self)
         with capture_context:
             result = original(self, *args, **kwargs)
 
@@ -132,6 +134,21 @@ def _parse_usage(instance: Any) -> dict[str, int] | None:
         TokenUsageKey.OUTPUT_TOKENS: usage.completion_tokens,
         TokenUsageKey.TOTAL_TOKENS: usage.total_tokens,
     }
+
+
+@contextmanager
+def _record_native_llm_usage(span: LiveSpan, instance: Any):
+    # Native LLMs do not call LiteLLM. They add the usage of each response to running totals.
+    before = dict(instance._token_usage)
+    yield
+    after = instance._token_usage
+    usage = {
+        TokenUsageKey.INPUT_TOKENS: after["prompt_tokens"] - before["prompt_tokens"],
+        TokenUsageKey.OUTPUT_TOKENS: after["completion_tokens"] - before["completion_tokens"],
+        TokenUsageKey.TOTAL_TOKENS: after["total_tokens"] - before["total_tokens"],
+    }
+    if usage[TokenUsageKey.TOTAL_TOKENS]:
+        span.set_attribute(SpanAttributeKey.CHAT_USAGE, usage)
 
 
 def patched_native_tool_call(original, self, *args, **kwargs):
@@ -238,7 +255,7 @@ def _resolve_standalone_span(original, kwargs) -> tuple[str, SpanType]:
 
 def _get_span_type(instance) -> str:
     import crewai
-    from crewai import LLM, Agent, Crew, Task
+    from crewai import Agent, Crew, Task
     from crewai.flow.flow import Flow
 
     try:
@@ -246,7 +263,7 @@ def _get_span_type(instance) -> str:
             return SpanType.CHAIN
         elif isinstance(instance, Agent):
             return SpanType.AGENT
-        elif isinstance(instance, LLM):
+        elif _is_crewai_llm(instance):
             return SpanType.LLM
         elif isinstance(instance, Flow):
             return SpanType.CHAIN
@@ -287,7 +304,7 @@ def _get_span_type(instance) -> str:
 
 def _get_span_name(instance) -> str | None:
     try:
-        from crewai import LLM, Agent, Crew, Task
+        from crewai import Agent, Crew, Task
 
         if isinstance(instance, Crew):
             default_name = Crew.model_fields["name"].default
@@ -296,7 +313,7 @@ def _get_span_name(instance) -> str | None:
             return instance.name
         elif isinstance(instance, Agent):
             return instance.role
-        elif isinstance(instance, LLM):
+        elif _is_crewai_llm(instance):
             return instance.model
 
     except AttributeError as e:
@@ -338,7 +355,7 @@ def _set_span_attributes(span: LiveSpan, instance):
     # Crewai is available only python >=3.10, so importing libraries inside methods.
     try:
         import crewai
-        from crewai import LLM, Agent, Crew, Task
+        from crewai import Agent, Crew, Task
         from crewai.flow.flow import Flow
 
         ## Memory class does not have helpful attributes
@@ -363,7 +380,7 @@ def _set_span_attributes(span: LiveSpan, instance):
                 if value is not None:
                     _set_sanitized_attribute(span, key, value)
 
-        elif isinstance(instance, LLM):
+        elif _is_crewai_llm(instance):
             llm = _get_llm_attributes(instance)
             for key, value in llm.items():
                 if value is not None:
@@ -371,7 +388,11 @@ def _set_span_attributes(span: LiveSpan, instance):
             # Set model name explicitly using the MODEL attribute key
             if model := getattr(instance, "model", None):
                 span.set_attribute(SpanAttributeKey.MODEL, model)
-                if isinstance(model, str):
+                if _is_native_llm(instance):
+                    # The provider prefix is stripped from the model name of native LLMs
+                    if provider := getattr(instance, "provider", None):
+                        span.set_attribute(SpanAttributeKey.MODEL_PROVIDER, provider)
+                elif isinstance(model, str):
                     match model.split("/", 1):
                         case [provider, _]:
                             span.set_attribute(SpanAttributeKey.MODEL_PROVIDER, provider)
@@ -506,6 +527,12 @@ def _is_crewai_llm(value) -> bool:
     except ImportError:
         from crewai import LLM as BaseLLM
     return isinstance(value, BaseLLM)
+
+
+def _is_native_llm(value) -> bool:
+    from crewai import LLM
+
+    return _is_crewai_llm(value) and not isinstance(value, LLM)
 
 
 def _get_llm_summary(llm) -> str:

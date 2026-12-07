@@ -21,6 +21,16 @@ _logger = logging.getLogger(__name__)
 
 FLAVOR_NAME = "crewai"
 
+# `crewai.LLM(...)` returns one of these instead of a `crewai.LLM` when CrewAI >= 1.0 supports
+# the provider natively. Other native providers inherit `call` from `OpenAICompletion`.
+_NATIVE_LLM_CLASSES = [
+    "crewai.llms.providers.openai.completion.OpenAICompletion",
+    "crewai.llms.providers.anthropic.completion.AnthropicCompletion",
+    "crewai.llms.providers.azure.completion.AzureCompletion",
+    "crewai.llms.providers.bedrock.completion.BedrockCompletion",
+    "crewai.llms.providers.gemini.completion.GeminiCompletion",
+]
+
 
 @autologging_integration(FLAVOR_NAME)
 def autolog(
@@ -106,6 +116,13 @@ def autolog(
         _apply_patches(native_tool_method_map, _import_class, native_tool_patch)
     except (AttributeError, ModuleNotFoundError) as e:
         _logger.error("An exception happens when applying auto-tracing to crewai. Exception: %s", e)
+
+    for class_path in _NATIVE_LLM_CLASSES:
+        try:
+            _apply_patches({class_path: ["call"]}, _import_class, patched_class_call)
+        except (AttributeError, ImportError) as e:
+            # The module raises ImportError when the provider's SDK is not installed
+            _logger.debug("Skip patching %s: %s", class_path, e)
 
     _record_event(
         AutologgingEvent, {"flavor": FLAVOR_NAME, "log_traces": log_traces, "disable": disable}
